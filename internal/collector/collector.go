@@ -2,6 +2,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -16,6 +17,7 @@ type Session interface {
 	Ping() (wp5rpc.PingResult, error)
 	Status(fresh bool) (wp5rpc.StatusResult, error)
 	ConfigAll() (map[string]float64, error)
+	FirmwareInfo() (wp5rpc.FirmwareInfoResult, error)
 	Close() error
 }
 
@@ -34,14 +36,16 @@ func (a wp5rpcAdapter) Open(ctx context.Context) (Session, error) {
 
 // Options configures Collector behavior.
 type Options struct {
-	RPCTimeout     time.Duration
-	CoalesceWindow time.Duration
-	ConfigCacheTTL time.Duration
-	IncludeConfig  bool
-	Fresh          bool
-	Now            func() time.Time
-	Location       *time.Location
-	Logger         *slog.Logger
+	RPCTimeout       time.Duration
+	CoalesceWindow   time.Duration
+	ConfigCacheTTL   time.Duration
+	IncludeConfig    bool
+	FirmwareCacheTTL time.Duration
+	IncludeFirmware  bool
+	Fresh            bool
+	Now              func() time.Time
+	Location         *time.Location
+	Logger           *slog.Logger
 }
 
 var errorReasons = []string{
@@ -49,6 +53,7 @@ var errorReasons = []string{
 	"connect",
 	"decode",
 	"disconnected",
+	"firmware",
 	"rpc",
 	"timeout",
 }
@@ -91,15 +96,19 @@ type Collector struct {
 	nowFn  func() time.Time
 	loc    *time.Location
 
-	mu             sync.Mutex
-	inFlight       *scrapeFlight
-	lastScrape     []byte
-	lastScrapeAt   time.Time
-	errCounts      map[string]uint64
-	cachedConfig   map[string]float64
-	configCachedAt time.Time
-	configExtCaps  int
-	wasConnected   bool
+	mu               sync.Mutex
+	inFlight         *scrapeFlight
+	lastScrape       []byte
+	lastScrapeAt     time.Time
+	errCounts        map[string]uint64
+	cachedConfig     map[string]float64
+	configCachedAt   time.Time
+	configExtCaps    int
+	cachedFirmware   *wp5rpc.FirmwareInfoResult
+	firmwareCachedAt time.Time
+	firmwareExtCaps  int
+	firmwareVersion  string
+	wasConnected     bool
 }
 
 // New constructs a Collector backed by a *wp5rpc.Client.
@@ -192,6 +201,7 @@ func (c *Collector) scrapeOnce(ctx context.Context) []byte {
 	var (
 		ping      *wp5rpc.PingResult
 		status    *wp5rpc.StatusResult
+		fwInfo    *wp5rpc.FirmwareInfoResult
 		cfgMap    map[string]float64
 		up        bool
 		scrapeErr string
@@ -229,7 +239,17 @@ func (c *Collector) scrapeOnce(ctx context.Context) []byte {
 					if extCaps == 0 {
 						extCaps = p.ExtCaps
 					}
+					fwVersion := ""
+					if st.FWVersion != nil && *st.FWVersion != "" {
+						fwVersion = *st.FWVersion
+					} else if p.FWVersion != nil && *p.FWVersion != "" {
+						fwVersion = *p.FWVersion
+					}
 					cfgMap = c.resolveConfig(sess, extCaps)
+					fwInfo = c.resolveFirmware(sess, (extCaps&wp5rpc.CapOTAExt) != 0, extCaps, fwVersion)
+					c.mu.Lock()
+					c.wasConnected = true
+					c.mu.Unlock()
 				}
 			}
 		}
@@ -241,7 +261,7 @@ func (c *Collector) scrapeOnce(ctx context.Context) []byte {
 	}
 
 	errSnapshot := c.snapshotErrCounts()
-	return c.render(up, duration, errSnapshot, ping, status, cfgMap, c.nowFn())
+	return c.render(up, duration, errSnapshot, ping, status, fwInfo, cfgMap, c.nowFn())
 }
 
 func (c *Collector) invalidateOnDisconnect(reason string) {
@@ -254,6 +274,10 @@ func (c *Collector) invalidateOnDisconnect(reason string) {
 	c.cachedConfig = nil
 	c.configCachedAt = time.Time{}
 	c.configExtCaps = 0
+	c.cachedFirmware = nil
+	c.firmwareCachedAt = time.Time{}
+	c.firmwareExtCaps = 0
+	c.firmwareVersion = ""
 }
 
 func (c *Collector) resolveConfig(sess Session, extCaps int) map[string]float64 {
@@ -280,7 +304,6 @@ func (c *Collector) resolveConfig(sess Session, extCaps int) map[string]float64 
 		c.logger.Warn("wp5d config.get failed", "error", err)
 		c.mu.Lock()
 		c.errCounts["config"]++
-		c.wasConnected = true
 		c.mu.Unlock()
 		return cachedCopy
 	}
@@ -289,9 +312,69 @@ func (c *Collector) resolveConfig(sess Session, extCaps int) map[string]float64 
 	c.cachedConfig = cloneConfig(cfg)
 	c.configCachedAt = c.nowFn()
 	c.configExtCaps = extCaps
-	c.wasConnected = true
 	c.mu.Unlock()
 	return cfg
+}
+
+func (c *Collector) resolveFirmware(sess Session, otaSupported bool, extCaps int, fwVersion string) *wp5rpc.FirmwareInfoResult {
+	if !c.opts.IncludeFirmware || !otaSupported {
+		c.mu.Lock()
+		c.cachedFirmware = nil
+		c.firmwareCachedAt = time.Time{}
+		c.firmwareExtCaps = extCaps
+		c.firmwareVersion = fwVersion
+		c.mu.Unlock()
+		return nil
+	}
+
+	now := c.nowFn()
+	c.mu.Lock()
+	sameEpoch := c.wasConnected &&
+		c.firmwareExtCaps == extCaps &&
+		c.firmwareVersion == fwVersion &&
+		c.cachedFirmware != nil
+	freshEnough := sameEpoch &&
+		c.opts.FirmwareCacheTTL > 0 &&
+		now.Sub(c.firmwareCachedAt) >= 0 &&
+		now.Sub(c.firmwareCachedAt) < c.opts.FirmwareCacheTTL
+	var cachedCopy *wp5rpc.FirmwareInfoResult
+	if sameEpoch {
+		cp := *c.cachedFirmware
+		cachedCopy = &cp
+	}
+	c.mu.Unlock()
+
+	if freshEnough {
+		return cachedCopy
+	}
+
+	fw, err := sess.FirmwareInfo()
+	if err != nil {
+		var rpcErr *wp5rpc.RPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == "ENOSYS" {
+			c.mu.Lock()
+			c.cachedFirmware = nil
+			c.firmwareCachedAt = time.Time{}
+			c.firmwareExtCaps = extCaps
+			c.firmwareVersion = fwVersion
+			c.mu.Unlock()
+			return nil
+		}
+		c.logger.Warn("wp5d firmware.info failed", "error", err)
+		c.mu.Lock()
+		c.errCounts["firmware"]++
+		c.mu.Unlock()
+		return cachedCopy
+	}
+
+	cp := fw
+	c.mu.Lock()
+	c.cachedFirmware = &cp
+	c.firmwareCachedAt = c.nowFn()
+	c.firmwareExtCaps = extCaps
+	c.firmwareVersion = fwVersion
+	c.mu.Unlock()
+	return &fw
 }
 
 func (c *Collector) snapshotErrCounts() map[string]uint64 {
@@ -311,7 +394,7 @@ func (c *Collector) renderCancelled() []byte {
 		errSnapshot[k] = v
 	}
 	c.mu.Unlock()
-	return c.render(false, 0, errSnapshot, nil, nil, nil, c.nowFn())
+	return c.render(false, 0, errSnapshot, nil, nil, nil, nil, c.nowFn())
 }
 
 func (c *Collector) render(
@@ -320,6 +403,7 @@ func (c *Collector) render(
 	errCounts map[string]uint64,
 	ping *wp5rpc.PingResult,
 	status *wp5rpc.StatusResult,
+	fwInfo *wp5rpc.FirmwareInfoResult,
 	cfg map[string]float64,
 	now time.Time,
 ) []byte {
@@ -406,6 +490,21 @@ func (c *Collector) render(
 		must(w.WriteGauge("wp5_usb_msc_mounted", "1 if Witty Pi 5 USB mass storage is currently mounted (extended firmware).", boolToFloat(ext.USBMscMounted)))
 		must(w.WriteGauge("wp5_power_failovers", "8-bit saturating Vusb/Vin power failover count persisted across hibernation (0..255).", float64(ext.FailoverCount)))
 		must(w.WriteGauge("wp5_watchdog_resets", "8-bit saturating Raspberry Pi missed-heartbeat watchdog power-cycle count persisted across hibernation (0..255).", float64(ext.WatchdogResets)))
+	}
+
+	if fwInfo != nil {
+		must(w.WriteGauge("wp5_firmware_partitioned", "1 if the RP2350 flash uses an A/B OTA partition table.", boolToFloat(fwInfo.Partitioned)))
+		if fwInfo.Partitioned {
+			must(w.WriteGauge("wp5_firmware_active_slot", "Active RP2350 A/B firmware partition slot (0=A, 1=B).", float64(fwInfo.ActiveSlot)))
+			must(w.WriteGauge("wp5_firmware_target_slot", "Target RP2350 A/B firmware partition slot for next OTA update (0=A, 1=B).", float64(fwInfo.TargetSlot)))
+		}
+		must(w.WriteGauge("wp5_firmware_tbyb_pending", "1 if the active firmware boot is an uncommitted Try-Before-You-Buy image.", boolToFloat(fwInfo.TBYBPending)))
+		if fwInfo.Partitioned {
+			must(w.WriteGauge("wp5_firmware_slot_size_bytes", "Size of each RP2350 A/B firmware slot in bytes.", float64(fwInfo.SlotSize)))
+		}
+		if fwInfo.OTAState != "" {
+			must(w.WriteGauge("wp5_firmware_ota_state_info", "Current firmware OTA session state.", 1, promtext.Label{Name: "state", Value: fwInfo.OTAState}))
+		}
 	}
 
 	if c.opts.IncludeConfig && cfg != nil {

@@ -18,7 +18,7 @@ import (
 	"github.com/Plopli/witty-pi-5-exporter/internal/wp5rpc"
 )
 
-var version = "dev"
+var version = "0.2.0"
 
 func main() {
 	cfg, err := config.Parse(os.Args[1:], os.Getenv)
@@ -34,12 +34,14 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	client := wp5rpc.NewClient(cfg.SocketPath, cfg.RPCTimeout)
 	coll := collector.New(client, collector.Options{
-		RPCTimeout:     cfg.RPCTimeout,
-		CoalesceWindow: cfg.CoalesceWindow,
-		ConfigCacheTTL: cfg.ConfigCacheTTL,
-		IncludeConfig:  cfg.IncludeConfig,
-		Fresh:          cfg.Fresh,
-		Logger:         logger,
+		RPCTimeout:       cfg.RPCTimeout,
+		CoalesceWindow:   cfg.CoalesceWindow,
+		ConfigCacheTTL:   cfg.ConfigCacheTTL,
+		IncludeConfig:    cfg.IncludeConfig,
+		FirmwareCacheTTL: cfg.FirmwareCacheTTL,
+		IncludeFirmware:  cfg.IncludeFirmware,
+		Fresh:            cfg.Fresh,
+		Logger:           logger,
 	})
 	srv := server.New(cfg.ListenAddr, coll, version, logger)
 
@@ -56,6 +58,8 @@ func main() {
 			"coalesce_window", cfg.CoalesceWindow,
 			"config_cache_ttl", cfg.ConfigCacheTTL,
 			"include_config", cfg.IncludeConfig,
+			"firmware_cache_ttl", cfg.FirmwareCacheTTL,
+			"include_firmware", cfg.IncludeFirmware,
 			"fresh", cfg.Fresh,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

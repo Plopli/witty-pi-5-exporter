@@ -1,4 +1,4 @@
-VERSION ?= 0.1.0
+VERSION ?= 0.2.0
 DEB_REV ?= 1
 DEB_ARCH ?= arm64
 BINARY := wp5-exporter
