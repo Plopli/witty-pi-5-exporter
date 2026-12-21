@@ -1,0 +1,9 @@
+/var/log/wp5-exporter/*.log {
+    weekly
+    rotate 4
+    maxsize 10M
+    compress
+    delaycompress
+    missingok
+    notifempty
+}

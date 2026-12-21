@@ -43,6 +43,7 @@ type Options struct {
 	FirmwareCacheTTL time.Duration
 	IncludeFirmware  bool
 	Fresh            bool
+	LogShipStats     func() (linesExported uint64, syncErrors uint64, lastSyncUnix float64)
 	Now              func() time.Time
 	Location         *time.Location
 	Logger           *slog.Logger
@@ -413,6 +414,13 @@ func (c *Collector) render(
 	must(w.WriteGauge("wp5_scrape_duration_seconds", "Duration of the last wp5d scrape in seconds.", durationSec))
 	for _, reason := range errorReasons {
 		must(w.WriteCounter("wp5_scrape_errors_total", "Total number of wp5d scrape errors by reason.", float64(errCounts[reason]), promtext.Label{Name: "reason", Value: reason}))
+	}
+
+	if c.opts.LogShipStats != nil {
+		linesExported, syncErrors, lastSyncUnix := c.opts.LogShipStats()
+		must(w.WriteCounter("wp5_firmware_log_lines_exported_total", "Total number of RP2350 firmware log lines exported to JSONL.", float64(linesExported)))
+		must(w.WriteCounter("wp5_firmware_log_sync_errors_total", "Total number of errors encountered while syncing RP2350 firmware logs.", float64(syncErrors)))
+		must(w.WriteGauge("wp5_firmware_log_last_sync_timestamp_seconds", "Unix timestamp of the last successful RP2350 firmware log sync.", lastSyncUnix))
 	}
 
 	if ping != nil {

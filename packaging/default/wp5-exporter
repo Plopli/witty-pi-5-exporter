@@ -8,8 +8,15 @@ WP5_EXPORTER_SOCKET="/run/wp5d/wp5d.sock"
 
 # Optional firmware.info A/B slot and TBYB metric caching
 # WP5_EXPORTER_INCLUDE_FIRMWARE="true"
-# WP5_EXPORTER_FIRMWARE_CACHE_TTL="60s"
+# WP5_EXPORTER_FIRMWARE_CACHE_TTL="5m"
+
+# Optional read-only RP2350 firmware JSONL log shipping (for Grafana Alloy / Loki)
+# WP5_EXPORTER_FIRMWARE_LOG_FILE="/var/log/wp5-exporter/firmware.log"
+# WP5_EXPORTER_FIRMWARE_LOG_STATE_FILE="/var/lib/wp5-exporter/firmware_log_cursor.json"
+# WP5_EXPORTER_FIRMWARE_LOG_INTERVAL="60s"
+# WP5_EXPORTER_FIRMWARE_LOG_TAIL_KB="16"
+# WP5_EXPORTER_FIRMWARE_LOG_DROP_POLL_NOISE="true"
 
 # Optional extra CLI flags passed to /usr/bin/wp5-exporter
-# Example: WP5_EXPORTER_ARGS="--coalesce-window=500ms --config-cache-ttl=60s --include-firmware=true --firmware-cache-ttl=60s --log-level=info"
+# Example: WP5_EXPORTER_ARGS="--coalesce-window=500ms --config-cache-ttl=60s --include-firmware=true --firmware-cache-ttl=5m --log-level=info"
 WP5_EXPORTER_ARGS=""

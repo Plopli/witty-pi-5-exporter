@@ -1,1 +1,2 @@
 /etc/default/wp5-exporter
+/etc/logrotate.d/wp5-exporter

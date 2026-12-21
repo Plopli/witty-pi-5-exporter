@@ -12,6 +12,10 @@ RestartSec=5s
 
 # Least-privilege sandboxing (no root, no i2c/wittypi group, read-only Unix socket client)
 DynamicUser=yes
+LogsDirectory=wp5-exporter
+LogsDirectoryMode=0755
+StateDirectory=wp5-exporter
+StateDirectoryMode=0750
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

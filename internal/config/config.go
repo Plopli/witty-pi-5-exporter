@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -17,10 +18,18 @@ const (
 	DefaultCoalesceWindow = 500 * time.Millisecond
 	DefaultConfigCacheTTL   = 60 * time.Second
 	DefaultIncludeConfig    = true
-	DefaultFirmwareCacheTTL = 60 * time.Second
-	DefaultIncludeFirmware  = true
-	DefaultFresh            = false
-	DefaultLogLevel         = "info"
+	DefaultFirmwareCacheTTL         = 5 * time.Minute
+	DefaultIncludeFirmware          = true
+	DefaultFirmwareLogFile          = ""
+	DefaultFirmwareLogStateFile     = ""
+	DefaultFirmwareLogInterval      = 60 * time.Second
+	MinFirmwareLogInterval          = 5 * time.Second
+	DefaultFirmwareLogTailKB        = 16
+	MinFirmwareLogTailKB            = 1
+	MaxFirmwareLogTailKB            = 64
+	DefaultFirmwareLogDropPollNoise = true
+	DefaultFresh                    = false
+	DefaultLogLevel                 = "info"
 )
 
 // Config holds runtime configuration for wp5-exporter.
@@ -31,9 +40,14 @@ type Config struct {
 	CoalesceWindow   time.Duration
 	ConfigCacheTTL   time.Duration
 	IncludeConfig    bool
-	FirmwareCacheTTL time.Duration
-	IncludeFirmware  bool
-	Fresh            bool
+	FirmwareCacheTTL         time.Duration
+	IncludeFirmware          bool
+	FirmwareLogFile          string
+	FirmwareLogStateFile     string
+	FirmwareLogInterval      time.Duration
+	FirmwareLogTailKB        int
+	FirmwareLogDropPollNoise bool
+	Fresh                    bool
 	LogLevelStr      string
 	LogLevel         slog.Level
 	ShowVersion      bool
@@ -53,9 +67,14 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 		CoalesceWindow:   DefaultCoalesceWindow,
 		ConfigCacheTTL:   DefaultConfigCacheTTL,
 		IncludeConfig:    DefaultIncludeConfig,
-		FirmwareCacheTTL: DefaultFirmwareCacheTTL,
-		IncludeFirmware:  DefaultIncludeFirmware,
-		Fresh:            DefaultFresh,
+		FirmwareCacheTTL:         DefaultFirmwareCacheTTL,
+		IncludeFirmware:          DefaultIncludeFirmware,
+		FirmwareLogFile:          DefaultFirmwareLogFile,
+		FirmwareLogStateFile:     DefaultFirmwareLogStateFile,
+		FirmwareLogInterval:      DefaultFirmwareLogInterval,
+		FirmwareLogTailKB:        DefaultFirmwareLogTailKB,
+		FirmwareLogDropPollNoise: DefaultFirmwareLogDropPollNoise,
+		Fresh:                    DefaultFresh,
 		LogLevelStr:      DefaultLogLevel,
 	}
 
@@ -107,6 +126,33 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 		}
 		cfg.IncludeFirmware = b
 	}
+	if v := strings.TrimSpace(getenv("WP5_EXPORTER_FIRMWARE_LOG_FILE")); v != "" {
+		cfg.FirmwareLogFile = v
+	}
+	if v := strings.TrimSpace(getenv("WP5_EXPORTER_FIRMWARE_LOG_STATE_FILE")); v != "" {
+		cfg.FirmwareLogStateFile = v
+	}
+	if v := strings.TrimSpace(getenv("WP5_EXPORTER_FIRMWARE_LOG_INTERVAL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid WP5_EXPORTER_FIRMWARE_LOG_INTERVAL %q: %w", v, err)
+		}
+		cfg.FirmwareLogInterval = d
+	}
+	if v := strings.TrimSpace(getenv("WP5_EXPORTER_FIRMWARE_LOG_TAIL_KB")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid WP5_EXPORTER_FIRMWARE_LOG_TAIL_KB %q: %w", v, err)
+		}
+		cfg.FirmwareLogTailKB = n
+	}
+	if v := strings.TrimSpace(getenv("WP5_EXPORTER_FIRMWARE_LOG_DROP_POLL_NOISE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid WP5_EXPORTER_FIRMWARE_LOG_DROP_POLL_NOISE %q: %w", v, err)
+		}
+		cfg.FirmwareLogDropPollNoise = b
+	}
 	if v := strings.TrimSpace(getenv("WP5_EXPORTER_FRESH")); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
@@ -129,6 +175,11 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	fs.BoolVar(&cfg.IncludeConfig, "include-config", cfg.IncludeConfig, "Export cached config.get threshold metrics (env: WP5_EXPORTER_INCLUDE_CONFIG)")
 	fs.DurationVar(&cfg.FirmwareCacheTTL, "firmware-cache-ttl", cfg.FirmwareCacheTTL, "Cache TTL for firmware.info; 0 disables caching (env: WP5_EXPORTER_FIRMWARE_CACHE_TTL)")
 	fs.BoolVar(&cfg.IncludeFirmware, "include-firmware", cfg.IncludeFirmware, "Export cached firmware.info A/B slot and TBYB metrics (env: WP5_EXPORTER_INCLUDE_FIRMWARE)")
+	fs.StringVar(&cfg.FirmwareLogFile, "firmware-log-file", cfg.FirmwareLogFile, "Path to JSONL output file for RP2350 firmware logs; empty disables (env: WP5_EXPORTER_FIRMWARE_LOG_FILE)")
+	fs.StringVar(&cfg.FirmwareLogStateFile, "firmware-log-state-file", cfg.FirmwareLogStateFile, "Path to JSON cursor file for firmware log deduplication (env: WP5_EXPORTER_FIRMWARE_LOG_STATE_FILE)")
+	fs.DurationVar(&cfg.FirmwareLogInterval, "firmware-log-interval", cfg.FirmwareLogInterval, "Polling interval for RP2350 firmware log.live (env: WP5_EXPORTER_FIRMWARE_LOG_INTERVAL)")
+	fs.IntVar(&cfg.FirmwareLogTailKB, "firmware-log-tail-kb", cfg.FirmwareLogTailKB, "KiB to fetch from log.tail on startup/reconnect/wrap (1..64) (env: WP5_EXPORTER_FIRMWARE_LOG_TAIL_KB)")
+	fs.BoolVar(&cfg.FirmwareLogDropPollNoise, "firmware-log-drop-poll-noise", cfg.FirmwareLogDropPollNoise, "Drop routine read-only polling admin noise from firmware logs (env: WP5_EXPORTER_FIRMWARE_LOG_DROP_POLL_NOISE)")
 	fs.BoolVar(&cfg.Fresh, "fresh", cfg.Fresh, "Request fresh=true on status.get (env: WP5_EXPORTER_FRESH)")
 	fs.StringVar(&cfg.LogLevelStr, "log-level", cfg.LogLevelStr, "Log level: debug|info|warn|error (env: WP5_EXPORTER_LOG_LEVEL)")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print version and exit")
@@ -142,6 +193,13 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
+	}
+	if !cfg.ShowVersion && cfg.FirmwareLogFile != "" && cfg.FirmwareLogStateFile == "" {
+		if stateDirs := strings.TrimSpace(getenv("STATE_DIRECTORY")); stateDirs != "" {
+			if first := strings.TrimSpace(strings.Split(stateDirs, ":")[0]); first != "" {
+				cfg.FirmwareLogStateFile = filepath.Join(first, "firmware_log_cursor.json")
+			}
+		}
 	}
 	return cfg, nil
 }
@@ -170,6 +228,14 @@ func (c *Config) Validate() error {
 	}
 	if c.FirmwareCacheTTL < 0 {
 		return fmt.Errorf("firmware-cache-ttl must be >= 0, got %s", c.FirmwareCacheTTL)
+	}
+	c.FirmwareLogFile = strings.TrimSpace(c.FirmwareLogFile)
+	c.FirmwareLogStateFile = strings.TrimSpace(c.FirmwareLogStateFile)
+	if c.FirmwareLogInterval < MinFirmwareLogInterval {
+		return fmt.Errorf("firmware-log-interval must be >= %s, got %s", MinFirmwareLogInterval, c.FirmwareLogInterval)
+	}
+	if c.FirmwareLogTailKB < MinFirmwareLogTailKB || c.FirmwareLogTailKB > MaxFirmwareLogTailKB {
+		return fmt.Errorf("firmware-log-tail-kb must be between %d and %d, got %d", MinFirmwareLogTailKB, MaxFirmwareLogTailKB, c.FirmwareLogTailKB)
 	}
 
 	lvl, norm, err := parseLogLevel(c.LogLevelStr)

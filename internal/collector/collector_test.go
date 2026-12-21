@@ -786,3 +786,41 @@ func TestCollectFirmwareCacheAndInvalidation(t *testing.T) {
 		t.Fatalf("expected slot 0 and fwCalls=3 after reconnect, got fwCalls=%d:\n%s", fwCalls, b4)
 	}
 }
+
+func TestCollectFirmwareLogSelfMetrics(t *testing.T) {
+	t.Run("emitted when enabled even when wp5_up=0", func(t *testing.T) {
+		opener := &fakeOpener{openFn: func(context.Context) (Session, error) {
+			return nil, &wp5rpc.ClientError{Kind: wp5rpc.ErrConnect, Err: errors.New("socket missing")}
+		}}
+		c := NewWithOpener(opener, Options{
+			LogShipStats: func() (uint64, uint64, float64) {
+				return 42, 3, 1797876000
+			},
+			Logger: discardLogger(),
+		})
+		body := string(c.Collect(context.Background()))
+		assertValidPromText(t, body)
+		for _, line := range []string{
+			"wp5_up 0",
+			"wp5_firmware_log_lines_exported_total 42",
+			"wp5_firmware_log_sync_errors_total 3",
+			"wp5_firmware_log_last_sync_timestamp_seconds 1.797876e+09",
+		} {
+			if !strings.Contains(body, line+"\n") {
+				t.Errorf("missing line %q in:\n%s", line, body)
+			}
+		}
+	})
+
+	t.Run("omitted when disabled", func(t *testing.T) {
+		opener := &fakeOpener{openFn: func(context.Context) (Session, error) {
+			return nil, &wp5rpc.ClientError{Kind: wp5rpc.ErrConnect, Err: errors.New("socket missing")}
+		}}
+		c := NewWithOpener(opener, Options{Logger: discardLogger()})
+		body := string(c.Collect(context.Background()))
+		assertValidPromText(t, body)
+		if strings.Contains(body, "wp5_firmware_log_") {
+			t.Fatalf("expected wp5_firmware_log_* omitted when disabled:\n%s", body)
+		}
+	})
+}
