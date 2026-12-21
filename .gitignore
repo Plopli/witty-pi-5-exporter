@@ -1,0 +1,11 @@
+build/
+dist/
+*.deb
+/wp5-exporter
+coverage.out
+*.cov
+.DS_Store
+Thumbs.db
+*.tmp
+.vscode/
+.idea/
