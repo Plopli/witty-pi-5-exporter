@@ -106,7 +106,7 @@ func TestExtendedFirmwareSnapshotSingleConn(t *testing.T) {
 	})
 
 	client := NewClient(sock, 2*time.Second)
-	snap, err := client.Snapshot(context.Background(), false, true)
+	snap, err := client.Snapshot(context.Background(), false, true, false)
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestStockV18Firmware(t *testing.T) {
 	})
 
 	client := NewClient(sock, 2*time.Second)
-	snap, err := client.Snapshot(context.Background(), true, true)
+	snap, err := client.Snapshot(context.Background(), true, true, false)
 	if err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
@@ -199,6 +199,100 @@ func TestRPCErrorEnvelope(t *testing.T) {
 	if !errors.As(err, &rpcErr) || rpcErr.Code != "ENOSYS" {
 		t.Fatalf("expected *RPCError{Code:ENOSYS}, got %v", err)
 	}
+}
+
+func TestFirmwareInfo(t *testing.T) {
+	t.Run("partitioned slot A/B via single-connection snapshot", func(t *testing.T) {
+		const pingJSON = `{"id":1,"ok":true,"result":{"version":"5.4.0","pid":842,"connected":true,"model":"Witty Pi 5","fw_version":"1.8","ext_caps":15,"ntp_synced":true,"last_rtc_sync_epoch":1797764400}}`
+		const statusJSON = `{"id":2,"ok":true,"result":{"model":"Witty Pi 5","model_id":1,"fw_version":"1.8","temperature_c":24.5,"power_mode":0,"vusb_v":5.0,"vin_v":12.0,"vout_v":5.0,"iout_a":0.5,"rpi_state":2,"startup_reason":"Button","shutdown_reason":"None","script_in_use":false,"rtc_valid":true,"ext_caps":15}}`
+		const configJSON = `{"id":3,"ok":true,"result":{"power_cut_delay":15}}`
+		const fwJSON = `{"id":4,"ok":true,"result":{"partitioned":true,"active_slot":0,"target_slot":1,"tbyb_pending":false,"slot_size":1011712,"product_id":81,"ota_state":"idle","written_pages":0,"total_pages":0,"ext_caps":15}}`
+
+		sock, conns, calls := startMockServer(t, func(method string, _ json.RawMessage) string {
+			switch method {
+			case "daemon.ping":
+				return pingJSON
+			case "status.get":
+				return statusJSON
+			case "config.get":
+				return configJSON
+			case "firmware.info":
+				return fwJSON
+			default:
+				return `{"id":0,"ok":false,"error":{"code":"ENOSYS","message":"unknown"}}`
+			}
+		})
+
+		client := NewClient(sock, 2*time.Second)
+		snap, err := client.Snapshot(context.Background(), false, true, true)
+		if err != nil {
+			t.Fatalf("Snapshot failed: %v", err)
+		}
+		if got := conns.Load(); got != 1 {
+			t.Fatalf("connections = %d, want 1", got)
+		}
+		if got := calls.Load(); got != 4 {
+			t.Fatalf("rpc calls = %d, want 4", got)
+		}
+		if snap.FirmwareErr != nil || snap.FirmwareInfo == nil {
+			t.Fatalf("expected FirmwareInfo without error, got info=%v err=%v", snap.FirmwareInfo, snap.FirmwareErr)
+		}
+		fw := snap.FirmwareInfo
+		if !fw.Partitioned || fw.ActiveSlot != 0 || fw.TargetSlot != 1 || fw.TBYBPending ||
+			fw.SlotSize != 1011712 || fw.ProductID != 81 || fw.OTAState != "idle" ||
+			fw.WrittenPages != 0 || fw.TotalPages != 0 || fw.ExtCaps != 15 {
+			t.Fatalf("unexpected FirmwareInfo: %+v", fw)
+		}
+	})
+
+	t.Run("tbyb pending", func(t *testing.T) {
+		sock, _, _ := startMockServer(t, func(method string, _ json.RawMessage) string {
+			if method == "firmware.info" {
+				return `{"id":1,"ok":true,"result":{"partitioned":true,"active_slot":1,"target_slot":0,"tbyb_pending":true,"slot_size":1011712,"product_id":81,"ota_state":"idle","written_pages":0,"total_pages":0,"ext_caps":15}}`
+			}
+			return `{"id":0,"ok":false,"error":{"code":"ENOSYS","message":"unknown"}}`
+		})
+		fw, err := NewClient(sock, 2*time.Second).FirmwareInfo(context.Background())
+		if err != nil {
+			t.Fatalf("FirmwareInfo failed: %v", err)
+		}
+		if !fw.Partitioned || fw.ActiveSlot != 1 || fw.TargetSlot != 0 || !fw.TBYBPending {
+			t.Fatalf("unexpected TBYB FirmwareInfo: %+v", fw)
+		}
+	})
+
+	t.Run("unpartitioned flash", func(t *testing.T) {
+		sock, _, _ := startMockServer(t, func(method string, _ json.RawMessage) string {
+			if method == "firmware.info" {
+				return `{"id":1,"ok":true,"result":{"partitioned":false,"active_slot":-1,"target_slot":-1,"tbyb_pending":false,"slot_size":0,"product_id":81,"ota_state":"idle","written_pages":0,"total_pages":0,"ext_caps":15}}`
+			}
+			return `{"id":0,"ok":false,"error":{"code":"ENOSYS","message":"unknown"}}`
+		})
+		fw, err := NewClient(sock, 2*time.Second).FirmwareInfo(context.Background())
+		if err != nil {
+			t.Fatalf("FirmwareInfo failed: %v", err)
+		}
+		if fw.Partitioned || fw.ActiveSlot != -1 || fw.TargetSlot != -1 || fw.SlotSize != 0 || fw.OTAState != "idle" {
+			t.Fatalf("unexpected unpartitioned FirmwareInfo: %+v", fw)
+		}
+	})
+
+	t.Run("ENOSYS error", func(t *testing.T) {
+		sock, _, _ := startMockServer(t, func(string, json.RawMessage) string {
+			return `{"id":1,"ok":false,"error":{"code":"ENOSYS","message":"Unknown method"}}`
+		})
+		_, err := NewClient(sock, 2*time.Second).FirmwareInfo(context.Background())
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if kind := ClassifyError(err); kind != ErrRPC {
+			t.Fatalf("ClassifyError = %q, want %q", kind, ErrRPC)
+		}
+		var rpcErr *RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != "ENOSYS" {
+			t.Fatalf("expected *RPCError{Code:ENOSYS}, got %v", err)
+		}
+	})
 }
 
 func TestTransportAndDecodeErrors(t *testing.T) {

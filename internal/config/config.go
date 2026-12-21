@@ -15,24 +15,28 @@ const (
 	DefaultSocketPath     = "/run/wp5d/wp5d.sock"
 	DefaultRPCTimeout     = 3 * time.Second
 	DefaultCoalesceWindow = 500 * time.Millisecond
-	DefaultConfigCacheTTL = 60 * time.Second
-	DefaultIncludeConfig  = true
-	DefaultFresh          = false
-	DefaultLogLevel       = "info"
+	DefaultConfigCacheTTL   = 60 * time.Second
+	DefaultIncludeConfig    = true
+	DefaultFirmwareCacheTTL = 60 * time.Second
+	DefaultIncludeFirmware  = true
+	DefaultFresh            = false
+	DefaultLogLevel         = "info"
 )
 
 // Config holds runtime configuration for wp5-exporter.
 type Config struct {
-	ListenAddr     string
-	SocketPath     string
-	RPCTimeout     time.Duration
-	CoalesceWindow time.Duration
-	ConfigCacheTTL time.Duration
-	IncludeConfig  bool
-	Fresh          bool
-	LogLevelStr    string
-	LogLevel       slog.Level
-	ShowVersion    bool
+	ListenAddr       string
+	SocketPath       string
+	RPCTimeout       time.Duration
+	CoalesceWindow   time.Duration
+	ConfigCacheTTL   time.Duration
+	IncludeConfig    bool
+	FirmwareCacheTTL time.Duration
+	IncludeFirmware  bool
+	Fresh            bool
+	LogLevelStr      string
+	LogLevel         slog.Level
+	ShowVersion      bool
 }
 
 // Parse parses CLI flags with WP5_EXPORTER_* environment variable fallbacks.
@@ -43,14 +47,16 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		ListenAddr:     DefaultListenAddr,
-		SocketPath:     DefaultSocketPath,
-		RPCTimeout:     DefaultRPCTimeout,
-		CoalesceWindow: DefaultCoalesceWindow,
-		ConfigCacheTTL: DefaultConfigCacheTTL,
-		IncludeConfig:  DefaultIncludeConfig,
-		Fresh:          DefaultFresh,
-		LogLevelStr:    DefaultLogLevel,
+		ListenAddr:       DefaultListenAddr,
+		SocketPath:       DefaultSocketPath,
+		RPCTimeout:       DefaultRPCTimeout,
+		CoalesceWindow:   DefaultCoalesceWindow,
+		ConfigCacheTTL:   DefaultConfigCacheTTL,
+		IncludeConfig:    DefaultIncludeConfig,
+		FirmwareCacheTTL: DefaultFirmwareCacheTTL,
+		IncludeFirmware:  DefaultIncludeFirmware,
+		Fresh:            DefaultFresh,
+		LogLevelStr:      DefaultLogLevel,
 	}
 
 	if v := strings.TrimSpace(getenv("WP5_EXPORTER_LISTEN_ADDR")); v != "" {
@@ -87,6 +93,20 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 		}
 		cfg.IncludeConfig = b
 	}
+	if v := strings.TrimSpace(getenv("WP5_EXPORTER_FIRMWARE_CACHE_TTL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid WP5_EXPORTER_FIRMWARE_CACHE_TTL %q: %w", v, err)
+		}
+		cfg.FirmwareCacheTTL = d
+	}
+	if v := strings.TrimSpace(getenv("WP5_EXPORTER_INCLUDE_FIRMWARE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid WP5_EXPORTER_INCLUDE_FIRMWARE %q: %w", v, err)
+		}
+		cfg.IncludeFirmware = b
+	}
 	if v := strings.TrimSpace(getenv("WP5_EXPORTER_FRESH")); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
@@ -107,6 +127,8 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	fs.DurationVar(&cfg.CoalesceWindow, "coalesce-window", cfg.CoalesceWindow, "Scrape coalescing window; 0 disables (env: WP5_EXPORTER_COALESCE_WINDOW)")
 	fs.DurationVar(&cfg.ConfigCacheTTL, "config-cache-ttl", cfg.ConfigCacheTTL, "Cache TTL for config.get; 0 disables caching (env: WP5_EXPORTER_CONFIG_CACHE_TTL)")
 	fs.BoolVar(&cfg.IncludeConfig, "include-config", cfg.IncludeConfig, "Export cached config.get threshold metrics (env: WP5_EXPORTER_INCLUDE_CONFIG)")
+	fs.DurationVar(&cfg.FirmwareCacheTTL, "firmware-cache-ttl", cfg.FirmwareCacheTTL, "Cache TTL for firmware.info; 0 disables caching (env: WP5_EXPORTER_FIRMWARE_CACHE_TTL)")
+	fs.BoolVar(&cfg.IncludeFirmware, "include-firmware", cfg.IncludeFirmware, "Export cached firmware.info A/B slot and TBYB metrics (env: WP5_EXPORTER_INCLUDE_FIRMWARE)")
 	fs.BoolVar(&cfg.Fresh, "fresh", cfg.Fresh, "Request fresh=true on status.get (env: WP5_EXPORTER_FRESH)")
 	fs.StringVar(&cfg.LogLevelStr, "log-level", cfg.LogLevelStr, "Log level: debug|info|warn|error (env: WP5_EXPORTER_LOG_LEVEL)")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print version and exit")
@@ -145,6 +167,9 @@ func (c *Config) Validate() error {
 	}
 	if c.ConfigCacheTTL < 0 {
 		return fmt.Errorf("config-cache-ttl must be >= 0, got %s", c.ConfigCacheTTL)
+	}
+	if c.FirmwareCacheTTL < 0 {
+		return fmt.Errorf("firmware-cache-ttl must be >= 0, got %s", c.FirmwareCacheTTL)
 	}
 
 	lvl, norm, err := parseLogLevel(c.LogLevelStr)

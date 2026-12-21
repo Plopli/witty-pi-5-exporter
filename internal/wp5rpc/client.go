@@ -15,6 +15,14 @@ import (
 // MaxResponseBytes bounds a single NDJSON response line read from wp5d.
 const MaxResponseBytes = 256 * 1024
 
+// Extended firmware capability bitmask values advertised in ext_caps.
+const (
+	CapLogExt       = 0x01
+	CapTransferExt  = 0x02
+	CapTelemetryExt = 0x04
+	CapOTAExt       = 0x08
+)
+
 // ErrorKind categorizes client errors for Prometheus scrape error telemetry.
 type ErrorKind string
 
@@ -163,12 +171,28 @@ type StatusResult struct {
 	ExtTelemetry   *ExtTelemetry `json:"ext_telemetry"`
 }
 
+// FirmwareInfoResult matches the wp5d firmware.info result object.
+type FirmwareInfoResult struct {
+	Partitioned  bool   `json:"partitioned"`
+	ActiveSlot   int    `json:"active_slot"`
+	TargetSlot   int    `json:"target_slot"`
+	TBYBPending  bool   `json:"tbyb_pending"`
+	SlotSize     int    `json:"slot_size"`
+	ProductID    int    `json:"product_id"`
+	OTAState     string `json:"ota_state"`
+	WrittenPages int    `json:"written_pages"`
+	TotalPages   int    `json:"total_pages"`
+	ExtCaps      int    `json:"ext_caps"`
+}
+
 // SnapshotResult holds the combined result of a single-connection snapshot.
 type SnapshotResult struct {
-	Ping      PingResult
-	Status    *StatusResult
-	Config    map[string]float64
-	ConfigErr error
+	Ping         PingResult
+	Status       *StatusResult
+	Config       map[string]float64
+	ConfigErr    error
+	FirmwareInfo *FirmwareInfoResult
+	FirmwareErr  error
 }
 
 type requestEnvelope struct {
@@ -282,6 +306,15 @@ func (s *Session) ConfigAll() (map[string]float64, error) {
 	}
 	if res == nil {
 		res = make(map[string]float64)
+	}
+	return res, nil
+}
+
+// FirmwareInfo invokes the read-only firmware.info RPC.
+func (s *Session) FirmwareInfo() (FirmwareInfoResult, error) {
+	var res FirmwareInfoResult
+	if err := s.call("firmware.info", struct{}{}, &res); err != nil {
+		return FirmwareInfoResult{}, err
 	}
 	return res, nil
 }
@@ -402,10 +435,20 @@ func (c *Client) ConfigAll(ctx context.Context) (map[string]float64, error) {
 	return sess.ConfigAll()
 }
 
-// Snapshot executes daemon.ping, status.get (when connected), and optional config.get
-// over a single AF_UNIX connection. A config.get failure is returned in ConfigErr
-// without failing the snapshot.
-func (c *Client) Snapshot(ctx context.Context, fresh bool, includeConfig bool) (SnapshotResult, error) {
+// FirmwareInfo opens a connection, calls firmware.info, and closes the connection.
+func (c *Client) FirmwareInfo(ctx context.Context) (FirmwareInfoResult, error) {
+	sess, err := c.Open(ctx)
+	if err != nil {
+		return FirmwareInfoResult{}, err
+	}
+	defer func() { _ = sess.Close() }()
+	return sess.FirmwareInfo()
+}
+
+// Snapshot executes daemon.ping, status.get (when connected), optional config.get,
+// and optional firmware.info over a single AF_UNIX connection. Non-fatal config.get
+// and firmware.info failures are returned in ConfigErr and FirmwareErr respectively.
+func (c *Client) Snapshot(ctx context.Context, fresh bool, includeConfig bool, includeFirmware bool) (SnapshotResult, error) {
 	sess, err := c.Open(ctx)
 	if err != nil {
 		return SnapshotResult{}, err
@@ -433,6 +476,15 @@ func (c *Client) Snapshot(ctx context.Context, fresh bool, includeConfig bool) (
 			snap.ConfigErr = err
 		} else {
 			snap.Config = cfg
+		}
+	}
+
+	if includeFirmware {
+		fw, err := sess.FirmwareInfo()
+		if err != nil {
+			snap.FirmwareErr = err
+		} else {
+			snap.FirmwareInfo = &fw
 		}
 	}
 	return snap, nil
