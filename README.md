@@ -1,0 +1,120 @@
+# Witty Pi 5 Prometheus Exporter (`wp5-exporter`)
+
+Standalone, zero-dependency Go Prometheus exporter for UUGear Witty Pi 5 hardware.
+It reads exclusively from `wp5d`'s read-only NDJSON Unix socket (`/run/wp5d/wp5d.sock`) and serves Prometheus metrics on `:9185` (`/metrics` and `/healthz`).
+
+- **Zero direct I2C access** (never opens `/dev/i2c-1` or takes `/var/lock/wittypi5_i2c.lock`).
+- **Zero source coupling** to `witty-pi-5-software`.
+- **Pure Go standard library** (zero external dependencies in `go.mod`, static `CGO_ENABLED=0` `arm64` binary).
+
+---
+
+## Architecture
+
+```text
++------------------+     /run/wp5d/wp5d.sock     +-------------------+     HTTP :9185     +--------------------+
+|  Witty Pi 5 HAT  | <---> wp5d (I2C owner) ---> |   wp5-exporter    | -----------------> |   Prometheus HA    |
+|  (0x51, FW >=1.8 |       daemon.ping           |   (DynamicUser)   |   /metrics         |  (single or HA)    |
+|   or extended)   |       status.get (cached)   |   500ms coalesce  |   /healthz         |  coalesced scrape  |
++------------------+       config.get (60s TTL)  +-------------------+                    +--------------------+
+```
+
+- **Single-connection snapshots:** Each uncoalesced scrape opens one `AF_UNIX` connection to `wp5d` and runs `daemon.ping`, `status.get` (`fresh: false` by default), and optional `config.get`.
+- **Scrape coalescing:** Concurrent scrapes (e.g., HA Prometheus peers) within `--coalesce-window` (default `500ms`) share a single `wp5d` round-trip.
+- **Config TTL cache:** `config.get` is cached for `--config-cache-ttl` (default `60s`) and automatically invalidated if `wp5d` disconnects/reconnects or `ext_caps` changes. A transient `config.get` failure increments `wp5_scrape_errors_total{reason="config"}` while keeping `wp5_up 1`.
+- **Always HTTP 200 on `/metrics`:** Even when `wp5d` is unreachable or reports `connected: false`, `/metrics` returns `200 OK` with `wp5_up 0`, `wp5_scrape_duration_seconds`, and `wp5_scrape_errors_total{reason=...}` (no stale sensor gauges).
+
+---
+
+## Quickstart
+
+```bash
+# Build native & arm64 binaries (requires Go 1.27+)
+make vet test build build-arm64
+
+# Run locally against a live wp5d socket
+./build/wp5-exporter-native --listen-addr=:9185 --socket=/run/wp5d/wp5d.sock
+
+# Check endpoints
+curl -fsS http://127.0.0.1:9185/healthz
+curl -fsS http://127.0.0.1:9185/metrics | head -n 40
+```
+
+---
+
+## Configuration (CLI Flags & Environment Variables)
+
+Precedence: **CLI flag > `WP5_EXPORTER_*` environment variable > default**.
+
+| Flag | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--listen-addr` | `WP5_EXPORTER_LISTEN_ADDR` | `:9185` | HTTP listen address for `/metrics` and `/healthz` |
+| `--socket` | `WP5_EXPORTER_SOCKET` | `/run/wp5d/wp5d.sock` | Path to `wp5d` read-only NDJSON Unix socket |
+| `--rpc-timeout` | `WP5_EXPORTER_RPC_TIMEOUT` | `3s` | Timeout for `wp5d` Unix socket RPC calls |
+| `--coalesce-window` | `WP5_EXPORTER_COALESCE_WINDOW` | `500ms` | Scrape coalescing window (`0` disables) |
+| `--config-cache-ttl` | `WP5_EXPORTER_CONFIG_CACHE_TTL` | `60s` | Cache TTL for `config.get` (`0` disables caching) |
+| `--include-config` | `WP5_EXPORTER_INCLUDE_CONFIG` | `true` | Export cached `config.get` threshold metrics |
+| `--fresh` | `WP5_EXPORTER_FRESH` | `false` | Request `fresh=true` on `status.get` (keep `false` to use `wp5d`'s 1 s cache) |
+| `--log-level` | `WP5_EXPORTER_LOG_LEVEL` | `info` | Structured log level (`debug\|info\|warn\|error`) |
+| `--version` | — | — | Print version and Go runtime version, then exit `0` |
+
+---
+
+## Security Model
+
+The packaged `wp5-exporter.service` runs under strict systemd least-privilege sandboxing:
+
+- `DynamicUser=yes` (never `root`, never `i2c`, never `wittypi` write group)
+- `NoNewPrivileges=yes`, `CapabilityBoundingSet=`, `AmbientCapabilities=`
+- `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`
+- `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`
+- `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`
+- `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`
+- `SystemCallFilter=@system-service`
+
+Because `wp5d` exposes its socket with mode `0666` and gates all mutating RPCs via `SO_PEERCRED`, the exporter can only ever invoke read-only methods (`daemon.ping`, `status.get`, `config.get`).
+
+---
+
+## Stock v1.8 vs Extended Firmware Compatibility
+
+- **Stock Witty Pi 5 v1.8 (`ext_caps: 0`, `ext_telemetry: null`):**
+  Exports all health, metadata (`ext_caps="0x00"`), power, thermal, state, RTC, DST, alarm, reason, and supported config metrics. Extended telemetry gauges and extended config keys (`low_voltage_debounce`, `early_power_cut`) are cleanly omitted.
+- **Extended firmware (`ext_caps != 0`, non-null `ext_telemetry`):**
+  Additionally exports `wp5_rpi_3v3_present`, `wp5_hw_watchdog_reboot`, `wp5_vin_recoverable`, `wp5_usb_msc_mounted`, `wp5_power_failovers`, `wp5_watchdog_resets`, `wp5_config_low_voltage_debounce_seconds`, and `wp5_config_early_power_cut`.
+
+---
+
+## Debian Package (`arm64`) Build & Install
+
+```bash
+# Build static arm64 binary and .deb archive
+make debpkg
+
+# Install on Raspberry Pi (Debian / Raspberry Pi OS arm64)
+sudo dpkg -i build/wp5-exporter_0.1.0-1_arm64.deb
+sudo systemctl status wp5-exporter.service
+```
+
+Default settings can be overridden in `/etc/default/wp5-exporter` (marked as a Debian conffile so upgrades preserve local edits).
+
+---
+
+## Companion Repositories
+
+- [Witty-Pi-5-Firmware (`@Plopli` fork)](https://github.com/Plopli/Witty-Pi-5-Firmware) — RP2350 firmware hardening and backwards-compatible I2C protocol extensions (`0x39–0x3A`, `0x48–0x4F`, `0xA661–0xA964`).
+- [Witty-Pi-5-Software (`@Plopli` fork)](https://github.com/Plopli/Witty-Pi-5-Software) — `wp5d` NDJSON Unix-socket daemon, `wp5ctl` CLI, NTP-aware RTC sync, and extended firmware auto-detection.
+
+## AI-Assisted Development Disclosure
+
+This project was developed via an **AI-assisted, human-directed workflow** (Gemini / Antigravity) under the technical direction of a human engineer (`@Plopli`):
+- **Human-owned:** architecture, security model, metric schema, code review, and live physical testing on Raspberry Pi + Witty Pi 5 hardware.
+- **AI-assisted:** implementation drafting, Go unit/race test generation, packaging scaffolding, and documentation.
+
+## Documentation
+
+- [docs/METRICS.md](./docs/METRICS.md) — Complete metric schema, Prometheus scrape config, and Alertmanager rules.
+
+## License
+
+BSD-3-Clause — see [LICENSE](./LICENSE).
