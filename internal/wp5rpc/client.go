@@ -3,6 +3,7 @@ package wp5rpc
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,8 @@ import (
 )
 
 // MaxResponseBytes bounds a single NDJSON response line read from wp5d.
-const MaxResponseBytes = 256 * 1024
+// Sized to hold up to log.tail(255) (~348 KiB base64 JSON) comfortably.
+const MaxResponseBytes = 512 * 1024
 
 // Extended firmware capability bitmask values advertised in ext_caps.
 const (
@@ -228,10 +230,11 @@ func NewClient(socketPath string, timeout time.Duration) *Client {
 
 // Session represents a single AF_UNIX connection supporting multiple sequential RPC calls.
 type Session struct {
-	conn    net.Conn
-	reader  *bufio.Reader
-	seq     *atomic.Uint64
-	maxResp int
+	conn       net.Conn
+	reader     *bufio.Reader
+	seq        *atomic.Uint64
+	maxResp    int
+	stopCancel func() bool
 }
 
 // Open dials wp5d's Unix socket with a deadline derived from ctx and the client timeout.
@@ -261,17 +264,28 @@ func (c *Client) Open(ctx context.Context) (*Session, error) {
 		return nil, &ClientError{Kind: ErrConnect, Err: err}
 	}
 
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+
 	return &Session{
-		conn:    conn,
-		reader:  bufio.NewReaderSize(conn, 16*1024),
-		seq:     &c.seq,
-		maxResp: MaxResponseBytes,
+		conn:       conn,
+		reader:     bufio.NewReaderSize(conn, 16*1024),
+		seq:        &c.seq,
+		maxResp:    MaxResponseBytes,
+		stopCancel: stopCancel,
 	}, nil
 }
 
 // Close closes the underlying Unix socket connection.
 func (s *Session) Close() error {
-	if s == nil || s.conn == nil {
+	if s == nil {
+		return nil
+	}
+	if s.stopCancel != nil {
+		s.stopCancel()
+	}
+	if s.conn == nil {
 		return nil
 	}
 	return s.conn.Close()
@@ -317,6 +331,40 @@ func (s *Session) FirmwareInfo() (FirmwareInfoResult, error) {
 		return FirmwareInfoResult{}, err
 	}
 	return res, nil
+}
+
+type logPayloadResult struct {
+	Bytes         int    `json:"bytes"`
+	ContentBase64 string `json:"content_base64"`
+}
+
+// LogLive invokes the read-only log.live RPC and returns the decoded log text.
+func (s *Session) LogLive() (string, error) {
+	var res logPayloadResult
+	if err := s.call("log.live", struct{}{}, &res); err != nil {
+		return "", err
+	}
+	decoded, err := base64.StdEncoding.DecodeString(res.ContentBase64)
+	if err != nil {
+		return "", &ClientError{Kind: ErrDecode, Method: "log.live", Err: fmt.Errorf("invalid base64 payload: %w", err)}
+	}
+	return string(decoded), nil
+}
+
+// LogTail invokes the read-only log.tail RPC for the last kb KiB and returns the decoded log text.
+func (s *Session) LogTail(kb int) (string, error) {
+	var res logPayloadResult
+	params := struct {
+		KB int `json:"kb"`
+	}{KB: kb}
+	if err := s.call("log.tail", params, &res); err != nil {
+		return "", err
+	}
+	decoded, err := base64.StdEncoding.DecodeString(res.ContentBase64)
+	if err != nil {
+		return "", &ClientError{Kind: ErrDecode, Method: "log.tail", Err: fmt.Errorf("invalid base64 payload: %w", err)}
+	}
+	return string(decoded), nil
 }
 
 func (s *Session) call(method string, params any, out any) error {
@@ -443,6 +491,26 @@ func (c *Client) FirmwareInfo(ctx context.Context) (FirmwareInfoResult, error) {
 	}
 	defer func() { _ = sess.Close() }()
 	return sess.FirmwareInfo()
+}
+
+// LogLive opens a connection, calls log.live, and closes the connection.
+func (c *Client) LogLive(ctx context.Context) (string, error) {
+	sess, err := c.Open(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = sess.Close() }()
+	return sess.LogLive()
+}
+
+// LogTail opens a connection, calls log.tail with the requested KiB count, and closes the connection.
+func (c *Client) LogTail(ctx context.Context, kb int) (string, error) {
+	sess, err := c.Open(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = sess.Close() }()
+	return sess.LogTail(kb)
 }
 
 // Snapshot executes daemon.ping, status.get (when connected), optional config.get,

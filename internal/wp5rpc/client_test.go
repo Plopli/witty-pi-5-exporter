@@ -3,6 +3,7 @@ package wp5rpc
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
@@ -339,6 +340,138 @@ func TestTransportAndDecodeErrors(t *testing.T) {
 		_, err := client.Ping(ctx)
 		if kind := ClassifyError(err); kind != ErrTimeout {
 			t.Fatalf("ClassifyError = %q, want %q (err=%v)", kind, ErrTimeout, err)
+		}
+	})
+}
+
+func TestLogLiveAndLogTail(t *testing.T) {
+	t.Run("LogLive decodes valid UTF-8 and empty payloads", func(t *testing.T) {
+		const sample = "[12-21 18:00:01.123] Raspberry Pi is running.\n"
+		b64 := base64.StdEncoding.EncodeToString([]byte(sample))
+		emptyNext := false
+		sock, _, _ := startMockServer(t, func(method string, _ json.RawMessage) string {
+			if method != "log.live" {
+				return `{"id":1,"ok":false,"error":{"code":"ENOSYS","message":"unexpected"}}`
+			}
+			if emptyNext {
+				return `{"id":2,"ok":true,"result":{"bytes":0,"content_base64":""}}`
+			}
+			return `{"id":1,"ok":true,"result":{"bytes":45,"content_base64":"` + b64 + `"}}`
+		})
+
+		client := NewClient(sock, 2*time.Second)
+		got, err := client.LogLive(context.Background())
+		if err != nil {
+			t.Fatalf("LogLive failed: %v", err)
+		}
+		if got != sample {
+			t.Fatalf("LogLive = %q, want %q", got, sample)
+		}
+
+		emptyNext = true
+		got, err = client.LogLive(context.Background())
+		if err != nil {
+			t.Fatalf("LogLive empty failed: %v", err)
+		}
+		if got != "" {
+			t.Fatalf("LogLive empty = %q, want empty", got)
+		}
+	})
+
+	t.Run("LogTail sends kb parameter and decodes payload", func(t *testing.T) {
+		const sample = "[12-21 17:59:59.000] Warm reboot handoff OK (GP13=1 GP12=0 mode=0 slot=0 tbyb=0)\n"
+		b64 := base64.StdEncoding.EncodeToString([]byte(sample))
+		var gotKB int
+		sock, _, _ := startMockServer(t, func(method string, params json.RawMessage) string {
+			if method != "log.tail" {
+				return `{"id":1,"ok":false,"error":{"code":"ENOSYS","message":"unexpected"}}`
+			}
+			var p struct {
+				KB int `json:"kb"`
+			}
+			_ = json.Unmarshal(params, &p)
+			gotKB = p.KB
+			return `{"id":1,"ok":true,"result":{"kb":16,"bytes":76,"content_base64":"` + b64 + `"}}`
+		})
+
+		client := NewClient(sock, 2*time.Second)
+		got, err := client.LogTail(context.Background(), 16)
+		if err != nil {
+			t.Fatalf("LogTail failed: %v", err)
+		}
+		if gotKB != 16 {
+			t.Fatalf("kb sent = %d, want 16", gotKB)
+		}
+		if got != sample {
+			t.Fatalf("LogTail = %q, want %q", got, sample)
+		}
+	})
+
+	t.Run("ENOSYS returns typed ErrRPC", func(t *testing.T) {
+		sock, _, _ := startMockServer(t, func(string, json.RawMessage) string {
+			return `{"id":1,"ok":false,"error":{"code":"ENOSYS","message":"Capability not supported"}}`
+		})
+		client := NewClient(sock, 2*time.Second)
+		for _, tc := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{"LogLive", func() (string, error) { return client.LogLive(context.Background()) }},
+			{"LogTail", func() (string, error) { return client.LogTail(context.Background(), 8) }},
+		} {
+			_, err := tc.fn()
+			if err == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+			if kind := ClassifyError(err); kind != ErrRPC {
+				t.Fatalf("%s: ClassifyError = %q, want %q", tc.name, kind, ErrRPC)
+			}
+			var rpcErr *RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != "ENOSYS" {
+				t.Fatalf("%s: expected *RPCError{Code:ENOSYS}, got %v", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("invalid base64 returns ErrDecode", func(t *testing.T) {
+		sock, _, _ := startMockServer(t, func(method string, _ json.RawMessage) string {
+			return `{"id":1,"ok":true,"result":{"bytes":4,"content_base64":"!!!not-base64!!!"}}`
+		})
+		client := NewClient(sock, 2*time.Second)
+		if _, err := client.LogLive(context.Background()); ClassifyError(err) != ErrDecode {
+			t.Fatalf("LogLive invalid b64 ClassifyError = %q, want %q (err=%v)", ClassifyError(err), ErrDecode, err)
+		}
+		if _, err := client.LogTail(context.Background(), 8); ClassifyError(err) != ErrDecode {
+			t.Fatalf("LogTail invalid b64 ClassifyError = %q, want %q (err=%v)", ClassifyError(err), ErrDecode, err)
+		}
+	})
+
+	t.Run("context cancel unblocks in-flight LogTail promptly", func(t *testing.T) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		sock, _, _ := startMockServer(t, func(string, json.RawMessage) string {
+			<-release
+			return `{"id":1,"ok":true,"result":{"kb":16,"bytes":0,"content_base64":""}}`
+		})
+		client := NewClient(sock, 30*time.Second)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(60 * time.Millisecond)
+			cancel()
+		}()
+
+		start := time.Now()
+		_, err := client.LogTail(ctx, 16)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected error after cancel, got nil")
+		}
+		if kind := ClassifyError(err); kind != ErrTimeout {
+			t.Fatalf("ClassifyError = %q, want %q (err=%v)", kind, ErrTimeout, err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("cancel took too long: %s", elapsed)
 		}
 	})
 }
