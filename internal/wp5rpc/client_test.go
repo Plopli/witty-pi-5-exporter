@@ -1,0 +1,250 @@
+package wp5rpc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func shortSocketPath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "wp5rpc-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "wp5d.sock")
+}
+
+type mockHandler func(method string, params json.RawMessage) string
+
+func startMockServer(t *testing.T, handler mockHandler) (string, *atomic.Int64, *atomic.Int64) {
+	t.Helper()
+	sockPath := shortSocketPath(t)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+
+	var conns atomic.Int64
+	var calls atomic.Int64
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				sc := bufio.NewScanner(c)
+				sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
+				for sc.Scan() {
+					var req struct {
+						ID     json.RawMessage `json:"id"`
+						Method string          `json:"method"`
+						Params json.RawMessage `json:"params"`
+					}
+					if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+						_, _ = c.Write([]byte(`{"id":null,"ok":false,"error":{"code":"EINVAL","message":"bad json"}}` + "\n"))
+						continue
+					}
+					calls.Add(1)
+					resp := handler(req.Method, req.Params)
+					if !strings.HasSuffix(resp, "\n") {
+						resp += "\n"
+					}
+					if _, err := c.Write([]byte(resp)); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
+
+	return sockPath, &conns, &calls
+}
+
+func TestExtendedFirmwareSnapshotSingleConn(t *testing.T) {
+	const pingJSON = `{"id":1,"ok":true,"result":{"version":"5.4.0","pid":842,"connected":true,"model":"Witty Pi 5","fw_version":"1.8","ext_caps":7,"ntp_synced":true,"last_rtc_sync_epoch":1797764400}}`
+	const statusJSON = `{"id":2,"ok":true,"result":{"model":"Witty Pi 5","model_id":1,"fw_version":"1.8","temperature_c":24.5,"power_mode":0,"vusb_v":5.02,"vin_v":12.01,"vout_v":5.05,"iout_a":0.48,"rpi_state":2,"startup_reason":"Button","shutdown_reason":"None","script_in_use":true,"rtc_valid":true,"rtc_time":{"year":2026,"month":12,"day":20,"hour":10,"minute":0,"second":0,"wday":0},"dst":{"enabled":true,"offset_minutes":60,"fixed_date":false,"applied":false,"begin":{"month":3,"week":0,"weekday":0,"hour":2,"minute":0},"end":{"month":10,"week":0,"weekday":0,"hour":3,"minute":0}},"startup_alarm":{"valid":true,"day":21,"hour":6,"minute":0,"second":0},"shutdown_alarm":{"valid":false,"day":0,"hour":0,"minute":0,"second":0},"ext_caps":7,"ext_telemetry":{"rpi_3v3_present":true,"hw_watchdog_reboot":true,"vin_recoverable":false,"usb_msc_mounted":true,"failover_count":3,"watchdog_resets":1}}}`
+	const configJSON = `{"id":3,"ok":true,"result":{"default_state":1,"power_cut_delay":5,"pulse_interval":8,"led_pulse_width":100,"dummy_load_width":0,"adj_vusb":0,"adj_vin":0,"adj_vout":0,"adj_iout":0,"ps_priority":1,"watchdog":2,"log_to_file":1,"low_voltage_threshold":11.5,"recovery_voltage_threshold":12.2,"over_temp_action":2,"over_temp_point":55,"below_temp_action":0,"below_temp_point":-10,"vin_hot_standby":1,"voltage_confirm_count":3,"low_voltage_debounce":10,"early_power_cut":1}}`
+
+	var freshSeen bool
+	sock, conns, calls := startMockServer(t, func(method string, params json.RawMessage) string {
+		switch method {
+		case "daemon.ping":
+			return pingJSON
+		case "status.get":
+			var p struct {
+				Fresh bool `json:"fresh"`
+			}
+			_ = json.Unmarshal(params, &p)
+			freshSeen = p.Fresh
+			return statusJSON
+		case "config.get":
+			return configJSON
+		default:
+			return `{"id":0,"ok":false,"error":{"code":"ENOSYS","message":"unknown"}}`
+		}
+	})
+
+	client := NewClient(sock, 2*time.Second)
+	snap, err := client.Snapshot(context.Background(), false, true)
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	if freshSeen {
+		t.Fatalf("expected fresh=false")
+	}
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("connections = %d, want 1", got)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("rpc calls = %d, want 3", got)
+	}
+	if snap.Ping.Version != "5.4.0" || snap.Ping.ExtCaps != 7 || !snap.Ping.NTPSynced {
+		t.Fatalf("unexpected ping: %+v", snap.Ping)
+	}
+	if snap.Ping.LastRTCSyncEpoch == nil || *snap.Ping.LastRTCSyncEpoch != 1797764400 {
+		t.Fatalf("unexpected last_rtc_sync_epoch: %v", snap.Ping.LastRTCSyncEpoch)
+	}
+	if snap.Status == nil || snap.Status.ExtTelemetry == nil {
+		t.Fatalf("expected status and ext_telemetry")
+	}
+	ext := snap.Status.ExtTelemetry
+	if !ext.RPi3V3Present || !ext.HWWdogReboot || ext.VinRecoverable || !ext.USBMscMounted || ext.FailoverCount != 3 || ext.WatchdogResets != 1 {
+		t.Fatalf("unexpected ext_telemetry: %+v", ext)
+	}
+	if len(snap.Config) != 22 {
+		t.Fatalf("config len = %d, want 22", len(snap.Config))
+	}
+	if snap.Config["low_voltage_debounce"] != 10 || snap.Config["early_power_cut"] != 1 {
+		t.Fatalf("missing extended config keys: %+v", snap.Config)
+	}
+}
+
+func TestStockV18Firmware(t *testing.T) {
+	const pingJSON = `{"id":1,"ok":true,"result":{"version":"5.4.0","pid":123,"connected":true,"model":"Witty Pi 5","fw_version":null,"ntp_synced":false,"last_rtc_sync_epoch":null}}`
+	const statusJSON = `{"id":2,"ok":true,"result":{"model":"Witty Pi 5","model_id":1,"fw_version":null,"temperature_c":21.25,"power_mode":1,"vusb_v":0.1,"vin_v":12.3,"vout_v":5.0,"iout_a":0.4,"rpi_state":2,"startup_reason":"Alarm","shutdown_reason":"None","script_in_use":false,"rtc_valid":false,"rtc_time":null,"dst":null,"startup_alarm":{"valid":false,"day":0,"hour":0,"minute":0,"second":0},"shutdown_alarm":{"valid":false,"day":0,"hour":0,"minute":0,"second":0},"ext_caps":0,"ext_telemetry":null}}`
+	const configJSON = `{"id":3,"ok":true,"result":{"default_state":1,"power_cut_delay":5,"pulse_interval":8,"led_pulse_width":100,"dummy_load_width":0,"adj_vusb":0,"adj_vin":0,"adj_vout":0,"adj_iout":0,"ps_priority":0,"watchdog":0,"log_to_file":0,"low_voltage_threshold":0.0,"recovery_voltage_threshold":0.0,"over_temp_action":0,"over_temp_point":55,"below_temp_action":0,"below_temp_point":-10,"vin_hot_standby":0,"voltage_confirm_count":2}}`
+
+	sock, _, _ := startMockServer(t, func(method string, _ json.RawMessage) string {
+		switch method {
+		case "daemon.ping":
+			return pingJSON
+		case "status.get":
+			return statusJSON
+		case "config.get":
+			return configJSON
+		default:
+			return `{"id":0,"ok":false,"error":{"code":"ENOSYS","message":"unknown"}}`
+		}
+	})
+
+	client := NewClient(sock, 2*time.Second)
+	snap, err := client.Snapshot(context.Background(), true, true)
+	if err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+	if snap.Ping.ExtCaps != 0 || snap.Ping.FWVersion != nil || snap.Ping.LastRTCSyncEpoch != nil {
+		t.Fatalf("unexpected stock ping: %+v", snap.Ping)
+	}
+	if snap.Status.ExtTelemetry != nil || snap.Status.RTCTime != nil || snap.Status.DST != nil {
+		t.Fatalf("expected nil optional fields on stock v1.8: %+v", snap.Status)
+	}
+	if len(snap.Config) != 20 {
+		t.Fatalf("config len = %d, want 20", len(snap.Config))
+	}
+}
+
+func TestRPCErrorEnvelope(t *testing.T) {
+	sock, _, _ := startMockServer(t, func(method string, _ json.RawMessage) string {
+		if method == "status.get" {
+			return `{"id":1,"ok":false,"error":{"code":"EIO","message":"I2C read failed"}}`
+		}
+		return `{"id":1,"ok":false,"error":{"code":"ENOSYS","message":"Not supported"}}`
+	})
+
+	client := NewClient(sock, 2*time.Second)
+	_, err := client.Status(context.Background(), false)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if kind := ClassifyError(err); kind != ErrRPC {
+		t.Fatalf("ClassifyError = %q, want %q", kind, ErrRPC)
+	}
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != "EIO" {
+		t.Fatalf("expected *RPCError{Code:EIO}, got %v", err)
+	}
+
+	_, err = client.ConfigAll(context.Background())
+	if !errors.As(err, &rpcErr) || rpcErr.Code != "ENOSYS" {
+		t.Fatalf("expected *RPCError{Code:ENOSYS}, got %v", err)
+	}
+}
+
+func TestTransportAndDecodeErrors(t *testing.T) {
+	t.Run("missing socket", func(t *testing.T) {
+		sock := shortSocketPath(t) // not created
+		client := NewClient(sock, time.Second)
+		_, err := client.Ping(context.Background())
+		if kind := ClassifyError(err); kind != ErrConnect {
+			t.Fatalf("ClassifyError = %q, want %q (err=%v)", kind, ErrConnect, err)
+		}
+	})
+
+	t.Run("malformed json", func(t *testing.T) {
+		sock, _, _ := startMockServer(t, func(string, json.RawMessage) string {
+			return `{not valid json`
+		})
+		client := NewClient(sock, time.Second)
+		_, err := client.Ping(context.Background())
+		if kind := ClassifyError(err); kind != ErrDecode {
+			t.Fatalf("ClassifyError = %q, want %q (err=%v)", kind, ErrDecode, err)
+		}
+	})
+
+	t.Run("oversized line", func(t *testing.T) {
+		big := `{"id":1,"ok":true,"result":{"version":"` + strings.Repeat("x", MaxResponseBytes+64) + `"}}`
+		sock, _, _ := startMockServer(t, func(string, json.RawMessage) string {
+			return big
+		})
+		client := NewClient(sock, 2*time.Second)
+		_, err := client.Ping(context.Background())
+		if kind := ClassifyError(err); kind != ErrDecode {
+			t.Fatalf("ClassifyError = %q, want %q (err=%v)", kind, ErrDecode, err)
+		}
+	})
+
+	t.Run("context timeout", func(t *testing.T) {
+		sock, _, _ := startMockServer(t, func(string, json.RawMessage) string {
+			time.Sleep(400 * time.Millisecond)
+			return `{"id":1,"ok":true,"result":{}}`
+		})
+		client := NewClient(sock, 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		_, err := client.Ping(ctx)
+		if kind := ClassifyError(err); kind != ErrTimeout {
+			t.Fatalf("ClassifyError = %q, want %q (err=%v)", kind, ErrTimeout, err)
+		}
+	})
+}
