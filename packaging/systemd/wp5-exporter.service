@@ -1,0 +1,31 @@
+[Unit]
+Description=Prometheus exporter for Witty Pi 5 (via wp5d)
+After=network.target wp5d.service
+Wants=wp5d.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/wp5-exporter
+ExecStart=/usr/bin/wp5-exporter $WP5_EXPORTER_ARGS
+Restart=on-failure
+RestartSec=5s
+
+# Least-privilege sandboxing (no root, no i2c/wittypi group, read-only Unix socket client)
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

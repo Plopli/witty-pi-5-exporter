@@ -1,0 +1,10 @@
+Package: wp5-exporter
+Version: 0.1.0
+Section: net
+Priority: optional
+Architecture: arm64
+Maintainer: Plopli <plopli@plopli.eu>
+Recommends: wp5
+Description: Prometheus exporter for Witty Pi 5 via wp5d Unix socket
+ Read-only Prometheus metrics exporter that queries wp5d over
+ /run/wp5d/wp5d.sock and exposes metrics on :9185 without direct I2C access.

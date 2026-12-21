@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable wp5-exporter.service
+    systemctl restart wp5-exporter.service
+fi
+
+exit 0
