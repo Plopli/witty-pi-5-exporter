@@ -71,7 +71,7 @@
 | `wp5_config_low_voltage_debounce_seconds` | `gauge` | `low_voltage_debounce` | Extended only |
 | `wp5_config_early_power_cut` | `gauge` | `early_power_cut` | Extended only |
 
-### 1.5 Firmware A/B Slot & OTA Status (`--include-firmware=true`, `ext_caps & 0x08 != 0`, cached 60 s)
+### 1.5 Firmware A/B Slot & OTA Status (`--include-firmware=true`, `ext_caps & 0x08 != 0`, cached 5 m)
 
 | Metric | Type | Labels | Unit / Values | Availability |
 | :--- | :--- | :--- | :--- | :--- |
@@ -83,6 +83,92 @@
 | `wp5_firmware_ota_state_info` | `gauge` | `state="idle\|receiving\|verified"` | `1` | When `ota_state != ""` |
 
 On stock v1.8 (`ext_caps=0x00`) and pre-OTA extended firmware (`ext_caps=0x07`), `firmware.info` is never called and all `wp5_firmware_*` metrics are omitted. If an older `wp5d` returns `ENOSYS`, metrics are silently omitted without incrementing `wp5_scrape_errors_total{reason="firmware"}`.
+
+### 1.6 Firmware Log Shipper Self-Metrics (when `--firmware-log-file != ""`)
+
+| Metric | Type | Labels | Unit / Values | Availability |
+| :--- | :--- | :--- | :--- | :--- |
+| `wp5_firmware_log_lines_exported_total` | `counter` | — | count | When `--firmware-log-file` is set (always emitted, even if `wp5_up == 0`) |
+| `wp5_firmware_log_sync_errors_total` | `counter` | — | count | When `--firmware-log-file` is set |
+| `wp5_firmware_log_last_sync_timestamp_seconds` | `gauge` | — | Unix seconds (`0` until first sync) | When `--firmware-log-file` is set |
+
+#### JSONL Output Schema (`/var/log/wp5-exporter/firmware.log`)
+
+Each exported line is a self-contained JSON object flushed via `O_CREATE|O_WRONLY|O_APPEND` (`0644`) and closed immediately (safe with standard `logrotate` rename + create without `SIGHUP` or `copytruncate`):
+
+```json
+{"ts":"2026-12-21T18:09:30.500Z","hat_ts":"12-21 19:09:30.500","hat_ts_valid":true,"source":"live","level":"info","event":"ota","msg":"OTA verify OK: slot=1 size=183464"}
+```
+
+- `ts`: UTC RFC 3339 millisecond timestamp (uses `now.UTC()` when `hat_ts_valid == false`, e.g., pre-RTC `01-01 00:00:` lines or >24 h clock skew).
+- `hat_ts`: Original `[MM-DD HH:MM:SS.mmm]` timestamp emitted by the RP2350 firmware.
+- `hat_ts_valid`: `true` if `hat_ts` resolved cleanly within ±24 h of host `now`.
+- `source`: `"tail"` (flash catch-up / wrap recovery) or `"live"` (RAM ring buffer).
+- `level`: `"error"`, `"warn"`, or `"info"`.
+- `event`: Low-cardinality category (`warm_reboot`, `ota`, `temp_alert`, `hibernate`, `rtc_alarm`, `button`, `schedule`, `config`, `power`, `admin`, `general`).
+- **Deduplication:** An ordered 64-entry window of raw-line SHA-256 hashes is persisted atomically to `--firmware-log-state-file` (auto-defaulting to `$STATE_DIRECTORY/firmware_log_cursor.json` under systemd). Routine read-only polling noise (`Admin CMD: Log RAM Snapshot|Log Tail|OTA Info`, `Chunk: N bytes...`, `Admin CMD: File Download Next`, `Download complete`) is dropped before hashing when `--firmware-log-drop-poll-noise=true`; error/failure lines are always preserved.
+
+#### Grafana Alloy Pipeline Snippet (Loki)
+
+```hcl
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+local.file_match "wp5_firmware_logs" {
+  path_targets = [{
+    __path__ = "/var/log/wp5-exporter/firmware.log",
+    job      = "witty_pi_5_firmware",
+    host     = constants.hostname,
+  }]
+}
+
+loki.source.file "wp5_firmware_logs" {
+  targets    = local.file_match.wp5_firmware_logs.targets
+  forward_to = [loki.process.wp5_firmware_logs.receiver]
+}
+
+loki.process "wp5_firmware_logs" {
+  forward_to = [loki.write.default.receiver]
+
+  stage.json {
+    expressions = {
+      ts     = "ts",
+      level  = "level",
+      event  = "event",
+      source = "source",
+    }
+  }
+
+  stage.labels {
+    values = {
+      level  = "",
+      event  = "",
+      source = "",
+    }
+  }
+
+  stage.timestamp {
+    source = "ts"
+    format = "RFC3339Nano"
+  }
+}
+
+local.file_match "wp5d_logs" {
+  path_targets = [{
+    __path__ = "/var/log/wp5d.log",
+    job      = "wp5d",
+    host     = constants.hostname,
+  }]
+}
+
+loki.source.file "wp5d_logs" {
+  targets    = local.file_match.wp5d_logs.targets
+  forward_to = [loki.write.default.receiver]
+}
+```
 
 ---
 

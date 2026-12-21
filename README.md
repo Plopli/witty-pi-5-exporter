@@ -16,14 +16,16 @@ It reads exclusively from `wp5d`'s read-only NDJSON Unix socket (`/run/wp5d/wp5d
 |  Witty Pi 5 HAT  | <---> wp5d (I2C owner) ---> |   wp5-exporter    | -----------------> |   Prometheus HA    |
 |  (0x51, FW >=1.8 |       daemon.ping           |   (DynamicUser)   |   /metrics         |  (single or HA)    |
 |   or extended)   |       status.get (cached)   |   500ms coalesce  |   /healthz         |  coalesced scrape  |
-+------------------+       config.get (60s TTL)  +-------------------+                    +--------------------+
-|  (0x51, FW >=1.8 |       firmware.info (60s)   |   500ms coalesce  |   /healthz         |  coalesced scrape  |
-+------------------+                             +-------------------+                    +--------------------+
+|                  |       config.get (60s TTL)  |                   +--------------------+--------------------+
+|                  |       firmware.info (5m)    |                   |   JSONL (optional) +--------------------+
+|                  |       log.live / log.tail   |   append & close  | -----------------> |   Alloy -> Loki    |
++------------------+                             +-------------------+   firmware.log     +--------------------+
 ```
 
 - **Single-connection snapshots:** Each uncoalesced scrape opens one `AF_UNIX` connection to `wp5d` and runs `daemon.ping`, `status.get` (`fresh: false` by default), optional `config.get`, and optional `firmware.info` (when `ext_caps & 0x08 != 0`).
 - **Scrape coalescing:** Concurrent scrapes (e.g., HA Prometheus peers) within `--coalesce-window` (default `500ms`) share a single `wp5d` round-trip.
-- **Config & firmware TTL caches:** `config.get` and `firmware.info` are cached for `--config-cache-ttl` / `--firmware-cache-ttl` (default `60s`) and automatically invalidated if `wp5d` disconnects/reconnects, `ext_caps` changes, or `fw_version` changes (for `firmware.info`). Transient errors increment `wp5_scrape_errors_total{reason="config"|"firmware"}` while keeping `wp5_up 1`; `ENOSYS` on `firmware.info` is silently omitted.
+- **Config & firmware TTL caches:** `config.get` is cached for `--config-cache-ttl` (default `60s`) and `firmware.info` for `--firmware-cache-ttl` (default `5m`). Both automatically invalidate if `wp5d` disconnects/reconnects, `ext_caps` changes, or `fw_version` changes (for `firmware.info`). Transient errors increment `wp5_scrape_errors_total{reason="config"|"firmware"}` while keeping `wp5_up 1`; `ENOSYS` on `firmware.info` is silently omitted.
+- **Optional RP2350 firmware JSONL log shipping:** When `--firmware-log-file` is set, a background goroutine runs catch-up (`log.tail` + `log.live`) on startup/reconnect and polls `log.live` every `--firmware-log-interval` (default `60s`), deduplicating across wraps and restarts with a persisted 64-hash overlap window, appending compact JSONL records, and closing the file descriptor after each batch so external `logrotate` never needs `SIGHUP` or `copytruncate`.
 - **Always HTTP 200 on `/metrics`:** Even when `wp5d` is unreachable or reports `connected: false`, `/metrics` returns `200 OK` with `wp5_up 0`, `wp5_scrape_duration_seconds`, and `wp5_scrape_errors_total{reason=...}` (no stale sensor gauges).
 
 ---
@@ -56,8 +58,13 @@ Precedence: **CLI flag > `WP5_EXPORTER_*` environment variable > default**.
 | `--coalesce-window` | `WP5_EXPORTER_COALESCE_WINDOW` | `500ms` | Scrape coalescing window (`0` disables) |
 | `--config-cache-ttl` | `WP5_EXPORTER_CONFIG_CACHE_TTL` | `60s` | Cache TTL for `config.get` (`0` disables caching) |
 | `--include-config` | `WP5_EXPORTER_INCLUDE_CONFIG` | `true` | Export cached `config.get` threshold metrics |
-| `--firmware-cache-ttl` | `WP5_EXPORTER_FIRMWARE_CACHE_TTL` | `60s` | Cache TTL for `firmware.info` (`0` disables caching) |
+| `--firmware-cache-ttl` | `WP5_EXPORTER_FIRMWARE_CACHE_TTL` | `5m` | Cache TTL for `firmware.info` (`0` disables caching) |
 | `--include-firmware` | `WP5_EXPORTER_INCLUDE_FIRMWARE` | `true` | Export cached `firmware.info` A/B slot and TBYB metrics |
+| `--firmware-log-file` | `WP5_EXPORTER_FIRMWARE_LOG_FILE` | `""` | Path to JSONL output file for RP2350 firmware logs (`""` disables) |
+| `--firmware-log-state-file` | `WP5_EXPORTER_FIRMWARE_LOG_STATE_FILE` | `""` | Path to persisted SHA-256 cursor JSON (auto-defaults to `$STATE_DIRECTORY/firmware_log_cursor.json` when log file is enabled) |
+| `--firmware-log-interval` | `WP5_EXPORTER_FIRMWARE_LOG_INTERVAL` | `60s` | Polling interval for `log.live` (minimum `5s`) |
+| `--firmware-log-tail-kb` | `WP5_EXPORTER_FIRMWARE_LOG_TAIL_KB` | `16` | KiB to request from `log.tail` on startup, reconnect, or wrap (`1..64`) |
+| `--firmware-log-drop-poll-noise` | `WP5_EXPORTER_FIRMWARE_LOG_DROP_POLL_NOISE` | `true` | Drop routine read-only polling admin noise (failures are always kept) |
 | `--fresh` | `WP5_EXPORTER_FRESH` | `false` | Request `fresh=true` on `status.get` (keep `false` to use `wp5d`'s 1 s cache) |
 | `--log-level` | `WP5_EXPORTER_LOG_LEVEL` | `info` | Structured log level (`debug\|info\|warn\|error`) |
 | `--version` | — | — | Print version and Go runtime version, then exit `0` |
@@ -76,7 +83,7 @@ The packaged `wp5-exporter.service` runs under strict systemd least-privilege sa
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`
 - `SystemCallFilter=@system-service`
 
-Because `wp5d` exposes its socket with mode `0666` and gates all mutating RPCs via `SO_PEERCRED`, the exporter can only ever invoke read-only methods (`daemon.ping`, `status.get`, `config.get`, `firmware.info`).
+Because `wp5d` exposes its socket with mode `0666` and gates all mutating RPCs via `SO_PEERCRED`, the exporter can only ever invoke read-only methods (`daemon.ping`, `status.get`, `config.get`, `firmware.info`, `log.live`, `log.tail`). When optional firmware log shipping is enabled, systemd provides isolated writable paths via `LogsDirectory=wp5-exporter` (`/var/log/wp5-exporter`, mode `0755`) and `StateDirectory=wp5-exporter` (`/var/lib/wp5-exporter`, mode `0750`).
 
 ---
 
@@ -98,11 +105,11 @@ Because `wp5d` exposes its socket with mode `0666` and gates all mutating RPCs v
 make debpkg
 
 # Install on Raspberry Pi (Debian / Raspberry Pi OS arm64)
-sudo dpkg -i build/wp5-exporter_0.2.0-1_arm64.deb
+sudo dpkg -i build/wp5-exporter_0.3.0-1_arm64.deb
 sudo systemctl status wp5-exporter.service
 ```
 
-Default settings can be overridden in `/etc/default/wp5-exporter` (marked as a Debian conffile so upgrades preserve local edits).
+Default settings can be overridden in `/etc/default/wp5-exporter`, and log rotation for `/var/log/wp5-exporter/*.log` is configured in `/etc/logrotate.d/wp5-exporter` (both marked as Debian conffiles so upgrades preserve local edits).
 
 ---
 
