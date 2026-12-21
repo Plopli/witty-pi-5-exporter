@@ -12,11 +12,11 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `wp5_up` | `gauge` | — | `1` if `daemon.ping` + `status.get` succeeded and `connected == true`, else `0` | Always |
 | `wp5_scrape_duration_seconds` | `gauge` | — | seconds | Always |
-| `wp5_scrape_errors_total` | `counter` | `reason="config\|connect\|decode\|disconnected\|rpc\|timeout"` | count | Always |
+| `wp5_scrape_errors_total` | `counter` | `reason="config\|connect\|decode\|disconnected\|firmware\|rpc\|timeout"` | count | Always |
 | `wp5_daemon_connected` | `gauge` | — | `0\|1` | When `daemon.ping` succeeds |
 | `wp5_daemon_ntp_synced` | `gauge` | — | `0\|1` | When `daemon.ping` succeeds |
 | `wp5_daemon_last_rtc_sync_timestamp_seconds` | `gauge` | — | Unix seconds | When non-null |
-| `wp5_info` | `gauge` | `model`, `fw_version`, `daemon_version`, `ext_caps` (`"0x07"` / `"0x00"`) | `1` | When `daemon.ping` succeeds |
+| `wp5_info` | `gauge` | `model`, `fw_version`, `daemon_version`, `ext_caps` (`"0x0f"` / `"0x07"` / `"0x00"`) | `1` | When `daemon.ping` succeeds |
 
 ### 1.2 Core Power, Thermal, State & RTC (`wp5_up == 1`)
 
@@ -70,6 +70,19 @@
 | `wp5_config_voltage_confirm_samples` | `gauge` | `voltage_confirm_count` (extra ADC confirmation re-read samples, `0..5`) | FW >= 1.8 |
 | `wp5_config_low_voltage_debounce_seconds` | `gauge` | `low_voltage_debounce` | Extended only |
 | `wp5_config_early_power_cut` | `gauge` | `early_power_cut` | Extended only |
+
+### 1.5 Firmware A/B Slot & OTA Status (`--include-firmware=true`, `ext_caps & 0x08 != 0`, cached 60 s)
+
+| Metric | Type | Labels | Unit / Values | Availability |
+| :--- | :--- | :--- | :--- | :--- |
+| `wp5_firmware_partitioned` | `gauge` | — | `0\|1` | OTA firmware & `wp5d` supporting `firmware.info` |
+| `wp5_firmware_active_slot` | `gauge` | — | `0=A`, `1=B` | When `partitioned == true` |
+| `wp5_firmware_target_slot` | `gauge` | — | `0=A`, `1=B` | When `partitioned == true` |
+| `wp5_firmware_tbyb_pending` | `gauge` | — | `0\|1` (uncommitted Try-Before-You-Buy boot) | OTA firmware & `wp5d` supporting `firmware.info` |
+| `wp5_firmware_slot_size_bytes` | `gauge` | — | bytes | When `partitioned == true` |
+| `wp5_firmware_ota_state_info` | `gauge` | `state="idle\|receiving\|verified"` | `1` | When `ota_state != ""` |
+
+On stock v1.8 (`ext_caps=0x00`) and pre-OTA extended firmware (`ext_caps=0x07`), `firmware.info` is never called and all `wp5_firmware_*` metrics are omitted. If an older `wp5d` returns `ENOSYS`, metrics are silently omitted without incrementing `wp5_scrape_errors_total{reason="firmware"}`.
 
 ---
 
@@ -152,6 +165,14 @@ groups:
           severity: warning
         annotations:
           summary: "Witty Pi 5 board temperature > 55C on {{ $labels.instance }} ({{ $value }}C)"
+
+      - alert: Wp5FirmwareTbybPending
+        expr: wp5_firmware_tbyb_pending{job="witty_pi_5"} == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Witty Pi 5 firmware TBYB boot uncommitted on {{ $labels.instance }}"
 ```
 
 *(Note: `wp5_power_failovers` and `wp5_watchdog_resets` are 8-bit saturating gauges `0..255`, so `changes(...[15m]) > 0` reliably catches events without false positives on reboot.)*

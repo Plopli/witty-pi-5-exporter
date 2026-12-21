@@ -17,11 +17,13 @@ It reads exclusively from `wp5d`'s read-only NDJSON Unix socket (`/run/wp5d/wp5d
 |  (0x51, FW >=1.8 |       daemon.ping           |   (DynamicUser)   |   /metrics         |  (single or HA)    |
 |   or extended)   |       status.get (cached)   |   500ms coalesce  |   /healthz         |  coalesced scrape  |
 +------------------+       config.get (60s TTL)  +-------------------+                    +--------------------+
+|  (0x51, FW >=1.8 |       firmware.info (60s)   |   500ms coalesce  |   /healthz         |  coalesced scrape  |
++------------------+                             +-------------------+                    +--------------------+
 ```
 
-- **Single-connection snapshots:** Each uncoalesced scrape opens one `AF_UNIX` connection to `wp5d` and runs `daemon.ping`, `status.get` (`fresh: false` by default), and optional `config.get`.
+- **Single-connection snapshots:** Each uncoalesced scrape opens one `AF_UNIX` connection to `wp5d` and runs `daemon.ping`, `status.get` (`fresh: false` by default), optional `config.get`, and optional `firmware.info` (when `ext_caps & 0x08 != 0`).
 - **Scrape coalescing:** Concurrent scrapes (e.g., HA Prometheus peers) within `--coalesce-window` (default `500ms`) share a single `wp5d` round-trip.
-- **Config TTL cache:** `config.get` is cached for `--config-cache-ttl` (default `60s`) and automatically invalidated if `wp5d` disconnects/reconnects or `ext_caps` changes. A transient `config.get` failure increments `wp5_scrape_errors_total{reason="config"}` while keeping `wp5_up 1`.
+- **Config & firmware TTL caches:** `config.get` and `firmware.info` are cached for `--config-cache-ttl` / `--firmware-cache-ttl` (default `60s`) and automatically invalidated if `wp5d` disconnects/reconnects, `ext_caps` changes, or `fw_version` changes (for `firmware.info`). Transient errors increment `wp5_scrape_errors_total{reason="config"|"firmware"}` while keeping `wp5_up 1`; `ENOSYS` on `firmware.info` is silently omitted.
 - **Always HTTP 200 on `/metrics`:** Even when `wp5d` is unreachable or reports `connected: false`, `/metrics` returns `200 OK` with `wp5_up 0`, `wp5_scrape_duration_seconds`, and `wp5_scrape_errors_total{reason=...}` (no stale sensor gauges).
 
 ---
@@ -54,6 +56,8 @@ Precedence: **CLI flag > `WP5_EXPORTER_*` environment variable > default**.
 | `--coalesce-window` | `WP5_EXPORTER_COALESCE_WINDOW` | `500ms` | Scrape coalescing window (`0` disables) |
 | `--config-cache-ttl` | `WP5_EXPORTER_CONFIG_CACHE_TTL` | `60s` | Cache TTL for `config.get` (`0` disables caching) |
 | `--include-config` | `WP5_EXPORTER_INCLUDE_CONFIG` | `true` | Export cached `config.get` threshold metrics |
+| `--firmware-cache-ttl` | `WP5_EXPORTER_FIRMWARE_CACHE_TTL` | `60s` | Cache TTL for `firmware.info` (`0` disables caching) |
+| `--include-firmware` | `WP5_EXPORTER_INCLUDE_FIRMWARE` | `true` | Export cached `firmware.info` A/B slot and TBYB metrics |
 | `--fresh` | `WP5_EXPORTER_FRESH` | `false` | Request `fresh=true` on `status.get` (keep `false` to use `wp5d`'s 1 s cache) |
 | `--log-level` | `WP5_EXPORTER_LOG_LEVEL` | `info` | Structured log level (`debug\|info\|warn\|error`) |
 | `--version` | — | — | Print version and Go runtime version, then exit `0` |
@@ -72,16 +76,18 @@ The packaged `wp5-exporter.service` runs under strict systemd least-privilege sa
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`
 - `SystemCallFilter=@system-service`
 
-Because `wp5d` exposes its socket with mode `0666` and gates all mutating RPCs via `SO_PEERCRED`, the exporter can only ever invoke read-only methods (`daemon.ping`, `status.get`, `config.get`).
+Because `wp5d` exposes its socket with mode `0666` and gates all mutating RPCs via `SO_PEERCRED`, the exporter can only ever invoke read-only methods (`daemon.ping`, `status.get`, `config.get`, `firmware.info`).
 
 ---
 
-## Stock v1.8 vs Extended Firmware Compatibility
+## Stock v1.8 vs Extended / OTA Firmware Compatibility
 
 - **Stock Witty Pi 5 v1.8 (`ext_caps: 0`, `ext_telemetry: null`):**
-  Exports all health, metadata (`ext_caps="0x00"`), power, thermal, state, RTC, DST, alarm, reason, and supported config metrics. Extended telemetry gauges and extended config keys (`low_voltage_debounce`, `early_power_cut`) are cleanly omitted.
-- **Extended firmware (`ext_caps != 0`, non-null `ext_telemetry`):**
-  Additionally exports `wp5_rpi_3v3_present`, `wp5_hw_watchdog_reboot`, `wp5_vin_recoverable`, `wp5_usb_msc_mounted`, `wp5_power_failovers`, `wp5_watchdog_resets`, `wp5_config_low_voltage_debounce_seconds`, and `wp5_config_early_power_cut`.
+  Exports all health, metadata (`ext_caps="0x00"`), power, thermal, state, RTC, DST, alarm, reason, and supported config metrics. Extended telemetry, extended config keys (`low_voltage_debounce`, `early_power_cut`), and `wp5_firmware_*` metrics are cleanly omitted (and `firmware.info` is never called).
+- **Pre-OTA extended firmware (`ext_caps: 0x07`, non-null `ext_telemetry`):**
+  Additionally exports `wp5_rpi_3v3_present`, `wp5_hw_watchdog_reboot`, `wp5_vin_recoverable`, `wp5_usb_msc_mounted`, `wp5_power_failovers`, `wp5_watchdog_resets`, `wp5_config_low_voltage_debounce_seconds`, and `wp5_config_early_power_cut`. `firmware.info` is not called.
+- **OTA-capable firmware (`ext_caps: 0x0f`, `WP5_CAP_OTA_EXT = 0x08`):**
+  Additionally queries read-only `firmware.info` and exports `wp5_firmware_partitioned`, `wp5_firmware_active_slot`, `wp5_firmware_target_slot`, `wp5_firmware_tbyb_pending`, `wp5_firmware_slot_size_bytes`, and `wp5_firmware_ota_state_info{state="..."}`. Older `wp5d` builds returning `ENOSYS` are silently ignored with `0` scrape errors.
 
 ---
 
@@ -92,7 +98,7 @@ Because `wp5d` exposes its socket with mode `0666` and gates all mutating RPCs v
 make debpkg
 
 # Install on Raspberry Pi (Debian / Raspberry Pi OS arm64)
-sudo dpkg -i build/wp5-exporter_0.1.0-1_arm64.deb
+sudo dpkg -i build/wp5-exporter_0.2.0-1_arm64.deb
 sudo systemctl status wp5-exporter.service
 ```
 
@@ -102,7 +108,7 @@ Default settings can be overridden in `/etc/default/wp5-exporter` (marked as a D
 
 ## Companion Repositories
 
-- [Witty-Pi-5-Firmware (`@Plopli` fork)](https://github.com/Plopli/Witty-Pi-5-Firmware) — RP2350 firmware hardening and backwards-compatible I2C protocol extensions (`0x39–0x3A`, `0x48–0x4F`, `0xA661–0xA964`).
+- [Witty-Pi-5-Firmware (`@Plopli` fork)](https://github.com/Plopli/Witty-Pi-5-Firmware) — RP2350 firmware hardening, A/B live I2C OTA (`0xB065–0xB66B`), and backwards-compatible I2C protocol extensions (`0x39–0x3A`, `0x48–0x4F`, `0xA661–0xA964`).
 - [Witty-Pi-5-Software (`@Plopli` fork)](https://github.com/Plopli/Witty-Pi-5-Software) — `wp5d` NDJSON Unix-socket daemon, `wp5ctl` CLI, NTP-aware RTC sync, and extended firmware auto-detection.
 
 ## AI-Assisted Development Disclosure
